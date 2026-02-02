@@ -1,0 +1,736 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// © Loukas Cycle Counter
+
+//@version=6
+indicator("Loukas Cycle Counter", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=500)
+
+// ============================================================================
+// SECTION 1: INPUTS
+// ============================================================================
+
+string GRP_ASSET = "Asset Configuration"
+i_assetType = input.string("SPY", "Asset Type", options=["SPY", "Gold", "Bitcoin", "Custom"], group=GRP_ASSET, tooltip="Select asset for preset cycle lengths")
+i_customDC  = input.int(40, "Custom Daily Cycle Length", minval=10, maxval=200, group=GRP_ASSET, tooltip="Trading days for Daily Cycle (Custom mode)")
+i_customIC  = input.int(24, "Custom Weekly/Investor Cycle (weeks)", minval=5, maxval=100, group=GRP_ASSET, tooltip="Weeks for Investor Cycle (Custom mode)")
+i_customYC  = input.int(48, "Custom Yearly Cycle (months)", minval=6, maxval=200, group=GRP_ASSET, tooltip="Months for Yearly Cycle (Custom mode)")
+
+string GRP_FIB = "Fibonacci Settings"
+i_showFibLines = input.bool(true, "Show Fib Projection Lines", group=GRP_FIB)
+i_fib1         = input.float(0.618, "Fib Level 1 (Earliest)", step=0.01, group=GRP_FIB)
+i_fib2         = input.float(0.786, "Fib Level 2 (Zone Start)", step=0.01, group=GRP_FIB)
+i_fib3         = input.float(1.0,   "Fib Level 3 (Expected)", step=0.01, group=GRP_FIB)
+i_fib4         = input.float(1.272, "Fib Level 4 (Zone End)", step=0.01, group=GRP_FIB)
+i_fib5         = input.float(1.618, "Fib Level 5 (Max Extension)", step=0.01, group=GRP_FIB)
+
+string GRP_ANCHOR = "Manual Cycle Low Anchors"
+i_anchorDC_use = input.bool(false, "Use Manual Daily Cycle Low", group=GRP_ANCHOR)
+i_anchorDC     = input.time(timestamp("2024-01-01 00:00 +0000"), "Last Daily Cycle Low Date", group=GRP_ANCHOR)
+i_anchorIC_use = input.bool(false, "Use Manual Weekly/Investor Cycle Low", group=GRP_ANCHOR)
+i_anchorIC     = input.time(timestamp("2024-01-01 00:00 +0000"), "Last Weekly/Investor Cycle Low Date", group=GRP_ANCHOR)
+i_anchorYC_use = input.bool(true, "Use Manual Yearly Cycle Low", group=GRP_ANCHOR, tooltip="Set to the most recent major cycle low (e.g., BTC Nov 2022, SPY Oct 2022)")
+i_anchorYC     = input.time(timestamp("2022-11-21 00:00 +0000"), "Last Yearly Cycle Low Date", group=GRP_ANCHOR)
+
+string GRP_SWING = "Swing Detection"
+i_swingLookback = input.int(5, "Swing Low Lookback Bars", minval=2, maxval=20, group=GRP_SWING, tooltip="Number of bars on each side to confirm a swing low")
+
+string GRP_DISPLAY = "Display Options"
+i_showScoreboard   = input.bool(true, "Show Cycle Scoreboard", group=GRP_DISPLAY)
+i_scoreboardPos    = input.string("Top Right", "Scoreboard Position", options=["Top Left", "Top Right", "Bottom Left", "Bottom Right", "Middle Right"], group=GRP_DISPLAY)
+i_showTimingZones  = input.bool(true, "Show Timing Zone Projections", group=GRP_DISPLAY)
+i_showDCmarkers    = input.bool(true, "Show Daily Cycle Low Markers", group=GRP_DISPLAY)
+i_showICmarkers    = input.bool(true, "Show Weekly/Investor Cycle Low Markers", group=GRP_DISPLAY)
+i_showYCmarkers    = input.bool(true, "Show Yearly Cycle Low Markers", group=GRP_DISPLAY)
+i_showPhaseShading = input.bool(false, "Show Cycle Phase Background Shading", group=GRP_DISPLAY)
+i_numProjections   = input.int(2, "Future Cycles to Project", minval=1, maxval=3, group=GRP_DISPLAY)
+
+string GRP_MA = "Moving Averages"
+i_showMA10d = input.bool(true, "Show 10-day SMA", group=GRP_MA)
+i_showMA10w = input.bool(false, "Show 10-week SMA (Weekly chart)", group=GRP_MA)
+
+string GRP_ALERTS = "Alert Settings"
+i_alertDCzone   = input.bool(true, "Alert: Entering Daily Timing Zone", group=GRP_ALERTS)
+i_alertICzone   = input.bool(true, "Alert: Entering Weekly Timing Zone", group=GRP_ALERTS)
+i_alertYCzone   = input.bool(true, "Alert: Entering Yearly Timing Zone", group=GRP_ALERTS)
+i_alertFailed   = input.bool(true, "Alert: Failed Cycle", group=GRP_ALERTS)
+i_alertNewCycle = input.bool(true, "Alert: New Cycle Confirmation (MA breakout)", group=GRP_ALERTS)
+
+
+// ============================================================================
+// SECTION 2: CYCLE LENGTHS & TIME CONSTANTS
+// ============================================================================
+
+// DC = trading days, IC = weeks, YC = months
+int dcLen = i_assetType == "Gold" ? 46 : i_assetType == "Bitcoin" ? 60 : i_assetType == "Custom" ? i_customDC : 40
+int icLen = i_assetType == "Gold" ? 24 : i_assetType == "Bitcoin" ? 22 : i_assetType == "Custom" ? i_customIC : 22
+int ycLen = i_assetType == "Gold" ? 96 : i_assetType == "Bitcoin" ? 48 : i_assetType == "Custom" ? i_customYC : 48
+
+// Time constants for timestamp-based counting (timeframe-independent)
+float MS_PER_DAY   = 86400000.0
+float MS_PER_WEEK  = MS_PER_DAY * 7.0
+float MS_PER_MONTH = MS_PER_DAY * 30.44
+
+// Trading day ratio: converts calendar days to trading days
+// Crypto trades 24/7 (every calendar day is a trading day)
+// Equities/Gold trade ~5 days per 7 calendar days
+float tradingRatio = i_assetType == "Bitcoin" ? 1.0 : 5.0 / 7.0
+
+// Milliseconds per one "trading day" in calendar time
+float MS_PER_TRADING_DAY = MS_PER_DAY / tradingRatio
+
+
+// ============================================================================
+// SECTION 3: HELPER FUNCTIONS
+// ============================================================================
+
+// Swing low detection (bar-based, sensitivity depends on chart timeframe)
+f_isSwingLow(float src, int lookback) =>
+    bool isLow = true
+    for i = 1 to lookback
+        if src[lookback] > src[lookback + i] or src[lookback] > src[lookback - i]
+            isLow := false
+            break
+    if src[lookback] >= src[lookback + 1] and src[lookback] >= src[lookback - 1]
+        isLow := false
+    isLow
+
+// Cycle Phase: 0=early, 1=mid, 2=late, 3=extended
+f_cyclePhase(int count, int length) =>
+    float pct = length > 0 ? count * 1.0 / length : 0.0
+    int phase = pct <= 0.25 ? 0 : pct <= 0.75 ? 1 : pct <= 1.0 ? 2 : 3
+    phase
+
+// Translation: RT=Right(bullish), LT=Left(bearish)
+f_translation(int peakPos, int cycleLen) =>
+    float mid = cycleLen / 2.0
+    string result = peakPos > 0 ? (peakPos > mid ? "RT" : "LT") : "TBD"
+    result
+
+// Progress bar (20 chars)
+f_progressBar(int current, int total) =>
+    float pctF = total > 0 ? math.min(current * 100.0 / total, 150.0) : 0.0
+    int filled = math.max(0, math.min(math.round(pctF / 5.0), 20))
+    int empty  = math.max(0, 20 - filled)
+    string bar = ""
+    if filled > 0
+        for i = 1 to filled
+            bar += "█"
+    if empty > 0
+        for i = 1 to empty
+            bar += "░"
+    bar
+
+f_translationDisplay(string trans) =>
+    string result = trans == "RT" ? "● RT" : trans == "LT" ? "○ LT" : "- TBD"
+    result
+
+f_zoneStatus(bool inZone, bool inExtended, bool overdue) =>
+    string status = overdue ? "!! OVERDUE" : inExtended ? "! EXTENDED" : inZone ? ">> IN ZONE" : ""
+    status
+
+// ── Timeframe-aware bar projection ──
+// Convert N trading days to bar count on current chart
+f_tradingDaysToBars(float td) =>
+    float result = td
+    if timeframe.isweekly
+        result := td / 5.0
+    else if timeframe.ismonthly
+        result := td / 21.0
+    else if timeframe.isintraday
+        result := td * 86400.0 / timeframe.in_seconds()
+    math.round(result)
+
+// Convert N weeks to bar count on current chart
+f_weeksToBars(float wk) =>
+    float result = wk * 5.0
+    if timeframe.isweekly
+        result := wk
+    else if timeframe.ismonthly
+        result := wk / 4.35
+    else if timeframe.isintraday
+        result := wk * 5.0 * 86400.0 / timeframe.in_seconds()
+    math.round(result)
+
+
+// ============================================================================
+// SECTION 4: SWING LOW DETECTION
+// ============================================================================
+
+// Timeframe-aware swing lookback: normalize detection window to ~5 trading days
+int swingLB = timeframe.isweekly ? math.max(2, math.round(i_swingLookback / 5.0)) : timeframe.ismonthly ? math.max(2, math.round(i_swingLookback / 21.0)) : i_swingLookback
+
+bool swingLow = f_isSwingLow(low, swingLB)
+
+
+// ============================================================================
+// SECTION 5: CYCLE COUNTING ENGINE (Timestamp-Based)
+// ============================================================================
+
+// All counts are derived from elapsed time since cycle low timestamps,
+// making them independent of chart timeframe.
+
+// --- Daily Cycle ---
+var int   dcLowTime     = 0       // Timestamp of last DCL
+var int   dcLowBar      = 0       // Bar index of last DCL (for visualization)
+var float dcLowPrice    = na
+var float dcHighPrice   = na
+var int   dcHighDay     = 0       // Peak trading day within cycle
+var float dcPriorLowPx  = na
+var bool  dcAnchored    = false
+var bool  dcAnchorBarFound = false
+var int   dcCount       = 0       // Current trading day count (computed from time)
+
+// --- Weekly/Investor Cycle ---
+var int   icLowTime     = 0
+var int   icLowBar      = 0
+var float icLowPrice    = na
+var float icHighPrice   = na
+var int   icHighWeek    = 0
+var float icPriorLowPx  = na
+var bool  icAnchored    = false
+var bool  icAnchorBarFound = false
+var int   icCount       = 0       // Current week count
+var int   icDCcount     = 0
+
+// --- Yearly Cycle ---
+var int   ycLowTime     = 0
+var int   ycLowBar      = 0
+var float ycLowPrice    = na
+var float ycHighPrice   = na
+var int   ycHighMonth   = 0
+var float ycPriorLowPx  = na
+var bool  ycAnchored    = false
+var bool  ycAnchorBarFound = false
+var int   ycCount       = 0       // Current month count
+
+// --- Failure tracking ---
+var bool dcFailedSignaled = false
+var bool icFailedSignaled = false
+var bool ycFailedSignaled = false
+
+// --- Initialize anchors ---
+if barstate.isfirst
+    if i_anchorDC_use
+        dcAnchored := true
+    if i_anchorIC_use
+        icAnchored := true
+    if i_anchorYC_use
+        ycAnchored := true
+
+// --- Anchor bar detection ---
+if i_anchorDC_use and not dcAnchorBarFound
+    if time >= i_anchorDC and (bar_index == 0 or time[1] < i_anchorDC)
+        dcAnchorBarFound := true
+        dcLowTime   := i_anchorDC
+        dcLowBar    := bar_index
+        dcLowPrice  := low
+        dcHighPrice := high
+        dcHighDay   := 1
+
+if i_anchorIC_use and not icAnchorBarFound
+    if time >= i_anchorIC and (bar_index == 0 or time[1] < i_anchorIC)
+        icAnchorBarFound := true
+        icLowTime   := i_anchorIC
+        icLowBar    := bar_index
+        icLowPrice  := low
+        icHighPrice := high
+        icHighWeek  := 1
+
+if i_anchorYC_use and not ycAnchorBarFound
+    if time >= i_anchorYC and (bar_index == 0 or time[1] < i_anchorYC)
+        ycAnchorBarFound := true
+        ycLowTime   := i_anchorYC
+        ycLowBar    := bar_index
+        ycLowPrice  := low
+        ycHighPrice := high
+        ycHighMonth := 1
+
+// --- Compute time-based counts on every bar ---
+// These are timeframe-independent: same result on daily, weekly, or monthly chart
+if dcAnchored and dcLowTime > 0 and time >= dcLowTime
+    float calDays = (time - dcLowTime) / MS_PER_DAY
+    dcCount := math.max(1, math.round(calDays * tradingRatio))
+
+if icAnchored and icLowTime > 0 and time >= icLowTime
+    float calDays = (time - icLowTime) / MS_PER_DAY
+    icCount := math.max(1, math.round(calDays / 7.0))
+
+if ycAnchored and ycLowTime > 0 and time >= ycLowTime
+    float calDays = (time - ycLowTime) / MS_PER_DAY
+    ycCount := math.max(1, math.round(calDays / 30.44))
+
+// --- Track cycle highs (with time-based peak positions) ---
+if dcAnchored and dcLowTime > 0 and time >= dcLowTime
+    if high > dcHighPrice or na(dcHighPrice)
+        dcHighPrice := high
+        float peakCal = (time - dcLowTime) / MS_PER_DAY
+        dcHighDay := math.max(1, math.round(peakCal * tradingRatio))
+
+if icAnchored and icLowTime > 0 and time >= icLowTime
+    if high > icHighPrice or na(icHighPrice)
+        icHighPrice := high
+        float peakCal = (time - icLowTime) / MS_PER_DAY
+        icHighWeek := math.max(1, math.round(peakCal / 7.0))
+
+if ycAnchored and ycLowTime > 0 and time >= ycLowTime
+    if high > ycHighPrice or na(ycHighPrice)
+        ycHighPrice := high
+        float peakCal = (time - ycLowTime) / MS_PER_DAY
+        ycHighMonth := math.max(1, math.round(peakCal / 30.44))
+
+// --- Swing low qualification (use time-based counts) ---
+bool dcSwingLowDetected = swingLow and (dcCount >= math.round(dcLen * 0.5) or not dcAnchored)
+bool icSwingLowDetected = swingLow and (icCount >= math.round(icLen * 0.5) or not icAnchored)
+bool ycSwingQualified   = swingLow and (ycCount >= math.round(ycLen * 0.5))
+
+// --- Daily cycle low reset ---
+if dcAnchored and dcAnchorBarFound and dcSwingLowDetected
+    dcPriorLowPx := dcLowPrice
+    dcLowTime    := time[swingLB]
+    dcLowBar     := bar_index - swingLB
+    dcLowPrice   := low[swingLB]
+    dcHighPrice  := high
+    dcHighDay    := 1
+    dcFailedSignaled := false
+
+if not dcAnchored and swingLow
+    dcAnchored       := true
+    dcAnchorBarFound := true
+    dcLowTime   := time[swingLB]
+    dcLowBar    := bar_index - swingLB
+    dcLowPrice  := low[swingLB]
+    dcHighPrice := high
+    dcHighDay   := 1
+
+// --- Weekly/Investor cycle low reset ---
+if icAnchored and icAnchorBarFound and icSwingLowDetected
+    icPriorLowPx := icLowPrice
+    icLowTime    := time[swingLB]
+    icLowBar     := bar_index - swingLB
+    icLowPrice   := low[swingLB]
+    icHighPrice  := high
+    icHighWeek   := 1
+    icDCcount    := 0
+    icFailedSignaled := false
+
+if not icAnchored and swingLow and bar_index > 100
+    icAnchored       := true
+    icAnchorBarFound := true
+    icLowTime   := time[swingLB]
+    icLowBar    := bar_index - swingLB
+    icLowPrice  := low[swingLB]
+    icHighPrice := high
+    icHighWeek  := 1
+
+// --- Yearly cycle low reset ---
+if ycAnchored and ycAnchorBarFound and ycSwingQualified and not i_anchorYC_use
+    ycPriorLowPx := ycLowPrice
+    ycLowTime    := time[swingLB]
+    ycLowBar     := bar_index - swingLB
+    ycLowPrice   := low[swingLB]
+    ycHighPrice  := high
+    ycHighMonth  := 1
+    ycFailedSignaled := false
+
+if not ycAnchored and swingLow and bar_index > 500
+    ycAnchored       := true
+    ycAnchorBarFound := true
+    ycLowTime   := time[swingLB]
+    ycLowBar    := bar_index - swingLB
+    ycLowPrice  := low[swingLB]
+    ycHighPrice := high
+    ycHighMonth := 1
+
+
+// ============================================================================
+// SECTION 6: FIBONACCI TIMING ZONE CALCULATIONS
+// ============================================================================
+
+float dcFib618 = math.round(dcLen * i_fib1)
+float dcFib786 = math.round(dcLen * i_fib2)
+float dcFib100 = math.round(dcLen * i_fib3)
+float dcFib127 = math.round(dcLen * i_fib4)
+float dcFib162 = math.round(dcLen * i_fib5)
+
+float icFib618 = math.round(icLen * i_fib1)
+float icFib786 = math.round(icLen * i_fib2)
+float icFib100 = math.round(icLen * i_fib3)
+float icFib127 = math.round(icLen * i_fib4)
+float icFib162 = math.round(icLen * i_fib5)
+
+float ycFib618 = math.round(ycLen * i_fib1)
+float ycFib786 = math.round(ycLen * i_fib2)
+float ycFib100 = math.round(ycLen * i_fib3)
+float ycFib127 = math.round(ycLen * i_fib4)
+float ycFib162 = math.round(ycLen * i_fib5)
+
+int dcPhase = f_cyclePhase(dcCount, dcLen)
+int icPhase = f_cyclePhase(icCount, icLen)
+int ycPhase = f_cyclePhase(ycCount, ycLen)
+
+bool dcInZone     = dcCount >= dcFib786 and dcCount <= dcFib127
+bool dcInExtended = dcCount >  dcFib127 and dcCount <= dcFib162
+bool dcOverdue    = dcCount >  dcFib162
+
+bool icInZone     = icCount >= icFib786 and icCount <= icFib127
+bool icInExtended = icCount >  icFib127 and icCount <= icFib162
+bool icOverdue    = icCount >  icFib162
+
+bool ycInZone     = ycCount >= ycFib786 and ycCount <= ycFib127
+bool ycInExtended = ycCount >  ycFib127 and ycCount <= ycFib162
+bool ycOverdue    = ycCount >  ycFib162
+
+
+// ============================================================================
+// SECTION 7: TRANSLATION & FAILED CYCLE DETECTION
+// ============================================================================
+
+string dcTranslation = f_translation(dcHighDay, dcLen)
+string icTranslation = f_translation(icHighWeek, icLen)
+string ycTranslation = f_translation(ycHighMonth, ycLen)
+
+// Failed cycle: price breaks below prior cycle low (use time-based counts for minimum age)
+bool dcFailed = not na(dcPriorLowPx) and close < dcPriorLowPx and dcCount > 5
+bool icFailed = not na(icPriorLowPx) and close < icPriorLowPx and icCount > 3
+bool ycFailed = not na(ycPriorLowPx) and close < ycPriorLowPx and ycCount > 5
+
+
+// ============================================================================
+// SECTION 8: MOVING AVERAGES
+// ============================================================================
+
+float ma10d = ta.sma(close, 10)
+float ma10w = ta.sma(close, 50)
+bool maBreakoutUp = ta.crossover(close, ma10d)
+
+plot(i_showMA10d ? ma10d : na, "10-day SMA", color=color.new(color.blue, 30), linewidth=1)
+plot(i_showMA10w ? ma10w : na, "10-week SMA", color=color.new(color.orange, 30), linewidth=2)
+
+
+// ============================================================================
+// SECTION 9: CYCLE LOW VISUALIZATION
+// ============================================================================
+
+color COL_DC = color.new(#2196F3, 0)
+color COL_IC = color.new(#FF9800, 0)
+color COL_YC = color.new(#9C27B0, 0)
+
+if i_showDCmarkers and dcSwingLowDetected and dcAnchored
+    label.new(bar_index - swingLB, low[swingLB], "DCL",
+         style=label.style_label_up, color=COL_DC, textcolor=color.white, size=size.small)
+
+if i_showICmarkers and icSwingLowDetected and icAnchored
+    label.new(bar_index - swingLB, low[swingLB], "ICL",
+         style=label.style_label_up, color=COL_IC, textcolor=color.white, size=size.normal)
+    line.new(bar_index - swingLB, low[swingLB] * 0.98,
+         bar_index - swingLB, high[swingLB] * 1.02,
+         color=COL_IC, width=2, style=line.style_solid)
+
+if i_showYCmarkers and i_anchorYC_use and ycAnchorBarFound and ycAnchored
+    if time >= i_anchorYC and (bar_index == 0 or time[1] < i_anchorYC)
+        label.new(bar_index, low, "YCL",
+             style=label.style_label_up, color=COL_YC, textcolor=color.white, size=size.large)
+        line.new(bar_index, low * 0.95, bar_index, high * 1.10,
+             color=COL_YC, width=3, style=line.style_solid)
+
+if dcFailed and not dcFailedSignaled
+    label.new(bar_index, high, "DC FAIL X",
+         style=label.style_label_down, color=color.red, textcolor=color.white, size=size.small)
+    dcFailedSignaled := true
+
+if icFailed and not icFailedSignaled
+    label.new(bar_index, high, "IC FAIL X",
+         style=label.style_label_down, color=color.red, textcolor=color.white, size=size.normal)
+    icFailedSignaled := true
+
+if ycFailed and not ycFailedSignaled
+    label.new(bar_index, high, "YC FAIL X",
+         style=label.style_label_down, color=color.red, textcolor=color.white, size=size.large)
+    ycFailedSignaled := true
+
+
+// ============================================================================
+// SECTION 10: TIMING ZONE VISUALIZATION (Timeframe-Aware Projections)
+// ============================================================================
+
+if barstate.islast and i_showTimingZones
+    float chartHi = ta.highest(high, 200)
+    float chartLo = ta.lowest(low, 200)
+
+    // === DAILY CYCLE TIMING ZONES (dcFib levels are in trading days) ===
+    if dcAnchored and dcLowBar > 0
+        for proj = 0 to i_numProjections - 1
+            // Base bar: current cycle low, or projected next cycle low
+            int baseBar = proj == 0 ? dcLowBar : dcLowBar + f_tradingDaysToBars(proj * dcLen)
+            int opac1   = proj == 0 ? 90 : 93
+            int opac2   = proj == 0 ? 93 : 96
+
+            int b618 = baseBar + f_tradingDaysToBars(dcFib618)
+            int b786 = baseBar + f_tradingDaysToBars(dcFib786)
+            int b100 = baseBar + f_tradingDaysToBars(dcFib100)
+            int b127 = baseBar + f_tradingDaysToBars(dcFib127)
+            int b162 = baseBar + f_tradingDaysToBars(dcFib162)
+
+            box.new(b786, chartHi, b127, chartLo,
+                 bgcolor=color.new(#2196F3, opac1), border_color=color.new(#2196F3, 80), border_width=1)
+            box.new(b127, chartHi, b162, chartLo,
+                 bgcolor=color.new(#2196F3, opac2), border_color=color.new(#2196F3, 90), border_width=1)
+
+            if i_showFibLines
+                line.new(b618, chartLo, b618, chartHi, color=color.new(#2196F3, 60), style=line.style_dashed, width=1)
+                line.new(b786, chartLo, b786, chartHi, color=color.new(#2196F3, 40), style=line.style_dashed, width=1)
+                line.new(b100, chartLo, b100, chartHi, color=color.new(#2196F3, 20), style=line.style_solid, width=2)
+                line.new(b127, chartLo, b127, chartHi, color=color.new(#2196F3, 40), style=line.style_dashed, width=1)
+                line.new(b162, chartLo, b162, chartHi, color=color.new(color.red, 40), style=line.style_dotted, width=1)
+
+                if proj == 0
+                    label.new(b618, chartHi, "0.618 (D" + str.tostring(math.round(dcFib618)) + ")",
+                         style=label.style_label_down, color=color.new(#2196F3, 60), textcolor=color.white, size=size.tiny)
+                    label.new(b786, chartHi, "0.786 (D" + str.tostring(math.round(dcFib786)) + ")",
+                         style=label.style_label_down, color=color.new(#2196F3, 40), textcolor=color.white, size=size.tiny)
+                    label.new(b100, chartHi, "1.0 (D" + str.tostring(math.round(dcFib100)) + ")",
+                         style=label.style_label_down, color=color.new(#2196F3, 20), textcolor=color.white, size=size.tiny)
+                    label.new(b127, chartHi, "1.272 (D" + str.tostring(math.round(dcFib127)) + ")",
+                         style=label.style_label_down, color=color.new(#2196F3, 40), textcolor=color.white, size=size.tiny)
+                    label.new(b162, chartHi, "1.618 (D" + str.tostring(math.round(dcFib162)) + ")",
+                         style=label.style_label_down, color=color.new(color.red, 40), textcolor=color.white, size=size.tiny)
+
+    // === WEEKLY/INVESTOR CYCLE TIMING ZONES (icFib levels are in weeks) ===
+    if icAnchored and icLowBar > 0
+        for proj = 0 to i_numProjections - 1
+            int baseBar_ic = proj == 0 ? icLowBar : icLowBar + f_weeksToBars(proj * icLen)
+            int opac1_ic   = proj == 0 ? 88 : 93
+            int opac2_ic   = proj == 0 ? 92 : 95
+
+            int ib618 = baseBar_ic + f_weeksToBars(icFib618)
+            int ib786 = baseBar_ic + f_weeksToBars(icFib786)
+            int ib100 = baseBar_ic + f_weeksToBars(icFib100)
+            int ib127 = baseBar_ic + f_weeksToBars(icFib127)
+            int ib162 = baseBar_ic + f_weeksToBars(icFib162)
+
+            box.new(ib786, chartHi, ib127, chartLo,
+                 bgcolor=color.new(#FF9800, opac1_ic), border_color=color.new(#FF9800, 70), border_width=1)
+            box.new(ib127, chartHi, ib162, chartLo,
+                 bgcolor=color.new(#FF9800, opac2_ic), border_color=color.new(#FF9800, 85), border_width=1)
+
+            if i_showFibLines and proj == 0
+                line.new(ib618, chartLo, ib618, chartHi, color=color.new(#FF9800, 60), style=line.style_dashed, width=1)
+                line.new(ib786, chartLo, ib786, chartHi, color=color.new(#FF9800, 40), style=line.style_dashed, width=2)
+                line.new(ib100, chartLo, ib100, chartHi, color=color.new(#FF9800, 20), style=line.style_solid, width=2)
+                line.new(ib127, chartLo, ib127, chartHi, color=color.new(#FF9800, 40), style=line.style_dashed, width=2)
+                line.new(ib162, chartLo, ib162, chartHi, color=color.new(color.red, 30), style=line.style_dotted, width=2)
+
+                label.new(ib786, chartHi * 0.998, "IC 0.786 (W" + str.tostring(math.round(icFib786)) + ")",
+                     style=label.style_label_down, color=color.new(#FF9800, 40), textcolor=color.white, size=size.tiny)
+                label.new(ib100, chartHi * 0.998, "IC 1.0 (W" + str.tostring(math.round(icFib100)) + ")",
+                     style=label.style_label_down, color=color.new(#FF9800, 20), textcolor=color.white, size=size.tiny)
+                label.new(ib127, chartHi * 0.998, "IC 1.272 (W" + str.tostring(math.round(icFib127)) + ")",
+                     style=label.style_label_down, color=color.new(#FF9800, 40), textcolor=color.white, size=size.tiny)
+
+
+// ============================================================================
+// SECTION 11: CYCLE PHASE BACKGROUND SHADING
+// ============================================================================
+
+bgcolor(i_showPhaseShading and dcAnchored and dcPhase == 0 ? color.new(color.green, 95) : na, title="Early Cycle")
+bgcolor(i_showPhaseShading and dcAnchored and dcPhase == 2 ? color.new(color.red, 95)   : na, title="Late Cycle")
+bgcolor(i_showPhaseShading and dcAnchored and dcPhase == 3 ? color.new(color.red, 90)   : na, title="Extended Cycle")
+
+
+// ============================================================================
+// SECTION 12: CYCLE SCOREBOARD TABLE
+// ============================================================================
+
+string tblPos = i_scoreboardPos == "Top Left" ? position.top_left : i_scoreboardPos == "Bottom Left" ? position.bottom_left : i_scoreboardPos == "Bottom Right" ? position.bottom_right : i_scoreboardPos == "Middle Right" ? position.middle_right : position.top_right
+
+var table scoreTable = table.new(tblPos, 5, 14,
+     bgcolor=color.new(#1a1a2e, 0), border_color=color.new(#e0e0e0, 40),
+     border_width=1, frame_color=color.new(#e0e0e0, 20), frame_width=2)
+
+if barstate.islast and i_showScoreboard
+    string assetName = i_assetType == "Custom" ? syminfo.ticker : i_assetType
+
+    // === HEADER ===
+    table.cell(scoreTable, 0, 0, "LOUKAS CYCLE SCOREBOARD - " + assetName,
+         text_color=color.white, text_size=size.normal, bgcolor=color.new(#0d47a1, 0), text_halign=text.align_center)
+    table.merge_cells(scoreTable, 0, 0, 4, 0)
+
+    // === YEARLY CYCLE ===
+    string ycYears = str.tostring(math.round(ycLen / 12.0))
+    table.cell(scoreTable, 0, 1, "YEARLY CYCLE (" + ycYears + "yr = " + str.tostring(ycLen) + " months)",
+         text_color=color.new(#CE93D8, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_halign=text.align_left)
+    table.merge_cells(scoreTable, 0, 1, 4, 1)
+
+    if ycAnchored
+        table.cell(scoreTable, 0, 2, "Month " + str.tostring(ycCount) + " of " + str.tostring(ycLen),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 1, 2, f_progressBar(ycCount, ycLen),
+             text_color=color.new(#CE93D8, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_font_family=font.family_monospace)
+        table.cell(scoreTable, 2, 2, str.tostring(math.min(math.round(ycCount * 100.0 / ycLen), 999.0)) + "%",
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 3, 2, f_translationDisplay(ycTranslation),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 4, 2, f_zoneStatus(ycInZone, ycInExtended, ycOverdue),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 0, 3,
+             "Fib Zone: Mo " + str.tostring(math.round(ycFib786)) + "-" + str.tostring(math.round(ycFib127)) +
+             " | 0.786=" + str.tostring(math.round(ycFib786)) + " | 1.0=" + str.tostring(math.round(ycFib100)) +
+             " | 1.272=" + str.tostring(math.round(ycFib127)),
+             text_color=color.new(color.gray, 20), text_size=size.tiny, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 3, 4, 3)
+    else
+        table.cell(scoreTable, 0, 2, "Anchor Required - Set Yearly Cycle Low date",
+             text_color=color.yellow, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 2, 4, 2)
+        table.cell(scoreTable, 0, 3, "", bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 3, 4, 3)
+
+    // === WEEKLY/INVESTOR CYCLE ===
+    table.cell(scoreTable, 0, 4, "WEEKLY/INVESTOR CYCLE (" + str.tostring(icLen) + " weeks)",
+         text_color=color.new(#FFB74D, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_halign=text.align_left)
+    table.merge_cells(scoreTable, 0, 4, 4, 4)
+
+    if icAnchored
+        table.cell(scoreTable, 0, 5, "Week " + str.tostring(icCount) + " of " + str.tostring(icLen),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 1, 5, f_progressBar(icCount, icLen),
+             text_color=color.new(#FFB74D, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_font_family=font.family_monospace)
+        table.cell(scoreTable, 2, 5, str.tostring(math.min(math.round(icCount * 100.0 / icLen), 999.0)) + "%",
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 3, 5, f_translationDisplay(icTranslation),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 4, 5, f_zoneStatus(icInZone, icInExtended, icOverdue),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 0, 6,
+             "Fib Zone: Wk " + str.tostring(math.round(icFib786)) + "-" + str.tostring(math.round(icFib127)) +
+             " | 0.786=" + str.tostring(math.round(icFib786)) + " | 1.0=" + str.tostring(math.round(icFib100)) +
+             " | 1.272=" + str.tostring(math.round(icFib127)),
+             text_color=color.new(color.gray, 20), text_size=size.tiny, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 6, 4, 6)
+    else
+        table.cell(scoreTable, 0, 5, "Anchor Required - Set Weekly Cycle Low date",
+             text_color=color.yellow, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 5, 4, 5)
+        table.cell(scoreTable, 0, 6, "", bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 6, 4, 6)
+
+    // === DAILY CYCLE ===
+    table.cell(scoreTable, 0, 7, "DAILY CYCLE (" + str.tostring(dcLen) + " days)",
+         text_color=color.new(#64B5F6, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_halign=text.align_left)
+    table.merge_cells(scoreTable, 0, 7, 4, 7)
+
+    if dcAnchored
+        table.cell(scoreTable, 0, 8, "Day " + str.tostring(dcCount) + " of " + str.tostring(dcLen),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 1, 8, f_progressBar(dcCount, dcLen),
+             text_color=color.new(#64B5F6, 0), text_size=size.small, bgcolor=color.new(#1a1a2e, 0), text_font_family=font.family_monospace)
+        table.cell(scoreTable, 2, 8, str.tostring(math.min(math.round(dcCount * 100.0 / dcLen), 999.0)) + "%",
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 3, 8, f_translationDisplay(dcTranslation),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 4, 8, f_zoneStatus(dcInZone, dcInExtended, dcOverdue),
+             text_color=color.white, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.cell(scoreTable, 0, 9,
+             "Fib Zone: Day " + str.tostring(math.round(dcFib786)) + "-" + str.tostring(math.round(dcFib127)) +
+             " | 0.786=" + str.tostring(math.round(dcFib786)) + " | 1.0=" + str.tostring(math.round(dcFib100)) +
+             " | 1.272=" + str.tostring(math.round(dcFib127)),
+             text_color=color.new(color.gray, 20), text_size=size.tiny, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 9, 4, 9)
+    else
+        table.cell(scoreTable, 0, 8, "Auto-detecting... waiting for swing low",
+             text_color=color.yellow, text_size=size.small, bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 8, 4, 8)
+        table.cell(scoreTable, 0, 9, "", bgcolor=color.new(#1a1a2e, 0))
+        table.merge_cells(scoreTable, 0, 9, 4, 9)
+
+    // === TRANSLATION SUMMARY ===
+    string ycPeakStr = ycAnchored ? str.tostring(ycHighMonth) : "-"
+    string icPeakStr = icAnchored ? str.tostring(icHighWeek)  : "-"
+    string dcPeakStr = dcAnchored ? str.tostring(dcHighDay)   : "-"
+    table.cell(scoreTable, 0, 10,
+         "TRANSLATION: YC Peak Mo " + ycPeakStr + " | IC Peak Wk " + icPeakStr + " | DC Peak Day " + dcPeakStr,
+         text_color=color.gray, text_size=size.tiny, bgcolor=color.new(#0d47a1, 20))
+    table.merge_cells(scoreTable, 0, 10, 4, 10)
+
+    // === FAILED CYCLE WARNINGS ===
+    string failRow = ""
+    if dcFailed
+        failRow := failRow + "DC FAILED  "
+    if icFailed
+        failRow := failRow + "IC FAILED  "
+    if ycFailed
+        failRow := failRow + "YC FAILED - TREND CHANGE LIKELY"
+    if failRow == ""
+        failRow := "No cycle failures detected"
+    color failColor = (dcFailed or icFailed or ycFailed) ? color.red : color.new(color.green, 20)
+    table.cell(scoreTable, 0, 11, failRow, text_color=failColor, text_size=size.tiny, bgcolor=color.new(#1a1a2e, 0))
+    table.merge_cells(scoreTable, 0, 11, 4, 11)
+
+    // === STATUS ===
+    string statusText = ""
+    if dcOverdue or dcInExtended
+        statusText := "Daily unclear > Check Weekly  |  "
+    if icOverdue or icInExtended
+        statusText := statusText + "Weekly unclear > Check Yearly  |  "
+    if dcInZone
+        statusText := statusText + "Inside Daily timing zone"
+    else if dcPhase <= 1
+        statusText := statusText + "Daily early/mid cycle"
+    else
+        statusText := statusText + "Daily late cycle"
+    if icAnchored and icPhase <= 1
+        statusText := statusText + ", Weekly bullish"
+    else if icAnchored and icPhase >= 2
+        statusText := statusText + ", Weekly late"
+    if ycAnchored and ycPhase <= 1
+        statusText := statusText + ", Yearly bullish"
+    else if ycAnchored and ycPhase >= 2
+        statusText := statusText + ", Yearly late"
+
+    table.cell(scoreTable, 0, 12, "STATUS: " + statusText,
+         text_color=color.new(color.white, 20), text_size=size.tiny, bgcolor=color.new(#0d47a1, 20))
+    table.merge_cells(scoreTable, 0, 12, 4, 12)
+
+    table.cell(scoreTable, 0, 13, "Loukas Cycle Counter v1.0",
+         text_color=color.new(color.gray, 40), text_size=size.tiny, bgcolor=color.new(#1a1a2e, 0))
+    table.merge_cells(scoreTable, 0, 13, 4, 13)
+
+
+// ============================================================================
+// SECTION 13: ALERTS
+// ============================================================================
+
+bool dcEnteredZone = dcInZone and not dcInZone[1]
+bool icEnteredZone = icInZone and not icInZone[1]
+bool ycEnteredZone = ycInZone and not ycInZone[1]
+
+alertcondition(dcEnteredZone, title="Daily Cycle Timing Zone",
+     message="{{ticker}}: Entering DAILY cycle timing zone. Watch for DCL.")
+alertcondition(icEnteredZone, title="Weekly/Investor Cycle Timing Zone",
+     message="{{ticker}}: Entering WEEKLY/INVESTOR cycle timing zone. Watch for ICL.")
+alertcondition(ycEnteredZone, title="Yearly Cycle Timing Zone",
+     message="{{ticker}}: Entering YEARLY cycle timing zone. Watch for YCL.")
+alertcondition(dcFailed and not dcFailed[1], title="Daily Cycle Failed",
+     message="{{ticker}}: DAILY cycle FAILED - price broke below prior DCL.")
+alertcondition(icFailed and not icFailed[1], title="Weekly/Investor Cycle Failed",
+     message="{{ticker}}: WEEKLY/INVESTOR cycle FAILED. MAJOR WARNING.")
+alertcondition(ycFailed and not ycFailed[1], title="Yearly Cycle Failed",
+     message="{{ticker}}: YEARLY cycle FAILED. CRITICAL.")
+alertcondition(maBreakoutUp, title="New Cycle Confirmation (MA Breakout)",
+     message="{{ticker}}: Price crossed above 10-day SMA.")
+alertcondition(dcOverdue and not dcOverdue[1], title="Daily Cycle Overdue",
+     message="{{ticker}}: Daily cycle OVERDUE beyond 1.618 extension.")
+alertcondition(icOverdue and not icOverdue[1], title="Weekly/Investor Cycle Overdue",
+     message="{{ticker}}: Weekly cycle OVERDUE beyond 1.618 extension.")
+
+
+// ============================================================================
+// SECTION 14: DATA EXPORT
+// ============================================================================
+
+plot(dcCount,     "DC Day Count",   display=display.data_window, color=color.new(color.blue, 100))
+plot(icCount,     "IC Week Count",  display=display.data_window, color=color.new(color.orange, 100))
+plot(ycCount,     "YC Month Count", display=display.data_window, color=color.new(color.purple, 100))
+plot(dcHighDay,   "DC Peak Day",    display=display.data_window, color=color.new(color.blue, 100))
+plot(icHighWeek,  "IC Peak Week",   display=display.data_window, color=color.new(color.orange, 100))
+plot(ycHighMonth, "YC Peak Month",  display=display.data_window, color=color.new(color.purple, 100))
